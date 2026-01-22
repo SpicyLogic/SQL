@@ -1,6 +1,6 @@
 USE [Beneq_v2]
 GO
-/****** Object:  StoredProcedure [Hmi].[GetRuntimeTraceFromToWithInitValue]    Script Date: 1/22/2026 10:28:00 AM ******/
+/****** Object:  StoredProcedure [Hmi].[RequestRuntimeTraceFromToWithInitValue]    Script Date: 2026/1/22 11:07:44 ******/
 SET ANSI_NULLS ON
 GO
 SET QUOTED_IDENTIFIER ON
@@ -8,73 +8,87 @@ GO
 
 -- =============================================
 -- Author:		Julian PEYR
--- Create date: 03.05.2023
--- Description:	Get Runtime trace data from given start time, end time and schema
+-- Create date: 18.08.2023
+-- Description:	Request historical data for a given start time, end time
 -- =============================================
-ALTER PROCEDURE [Hmi].[GetRuntimeTraceFromToWithInitValue] 	
+ALTER PROCEDURE [Hmi].[RequestRuntimeTraceFromToWithInitValue] 	
     @fromTime nvarchar(23) = '',
     @toTime nvarchar(23) = '',
-    @iSchema bigint =0
+	@forceCancelled bit=0
+
 AS
 BEGIN
     SET NOCOUNT ON;
 
-    DECLARE @maxTime nvarchar(23);
-    DECLARE @minTime nvarchar(23);	
-    DECLARE @lastId bigint;
-    DECLARE @lastTime nvarchar(23);   
+	DECLARE @countR int;
+	DECLARE @LastIdTable table (id bigint)
+	DECLARE @dialog_handle UNIQUEIDENTIFIER;	
+	DECLARE @XMLMessage XML
+	DECLARE @result int;
+	DECLARE @needToForce bit=0;
 
-	SET @minTime=0;
-	SET @maxTime=0;
+	BEGIN TRANSACTION;  
+  
+	EXEC @result = sp_getapplock @Resource = 'TraceFromToLock',  @LockMode = 'Exclusive', @LockTimeout=1000; 
+	IF @result IN ( 0, 1 )
+	BEGIN
 
-    SELECT TOP 1 @minTime = [TIME] FROM RUNTIME_TraceQuery WHERE ID= -2 AND RUNTIME_ID=-2;
-	SELECT TOP 1 @maxTime = [TIME] FROM RUNTIME_TraceQuery WHERE ID= -1 AND RUNTIME_ID=-2;	
+		--Clean old requests (more than 2 days)
+		DELETE FROM RUNTIME_TraceQueryQueue WHERE [rTime]<DATEADD(day,-2,SYSDATETIME())
 
-    IF(@fromTime<@minTime OR @toTime>@maxTime )
+		IF(@forceCancelled=0 )
+		BEGIN
 
-        BEGIN
-            DELETE FROM RUNTIME_TraceQuery
+			SELECT @countR = COUNT(id) FROM RUNTIME_TraceQueryQueue WHERE [executed] = 0 AND [running] = 0 AND [cancelled] = 0
+   
+			IF(@countR>0)
+			BEGIN
+				SELECT [id], CONVERT(nvarchar(23), [rTime], 121) AS [TIME], 1 AS [Reason] FROM RUNTIME_TraceQueryQueue WHERE [executed] = 0 AND [running] = 0 AND [cancelled] = 0
+				SET @needToForce=1
+			END
+			IF( @needToForce=0)
+			BEGIN
+				SELECT @countR = COUNT(id) FROM RUNTIME_TraceQueryQueue WHERE ([executed] = 0 AND [running] = 1) OR ([executed] = 1 AND  [resultRead] = 0) AND [cancelled] = 0
 
-           INSERT INTO RUNTIME_TraceQuery VALUES(-2,-2,-1,-1,0,0,@fromTime,0)
-           INSERT INTO RUNTIME_TraceQuery VALUES(-1,-2,-1,-1,0,0,@toTime,0)
+				IF(@countR>0)
+				BEGIN
+					SELECT [id], CONVERT(nvarchar(23), [rTime], 121) AS [TIME], 2 AS [Reason] FROM RUNTIME_TraceQueryQueue WHERE ([executed] = 0 AND  [running] = 1) OR ([executed] = 1 AND  [resultRead] = 0) AND [cancelled] = 0
+					SET @needToForce=1
+				END
+			END
+		END
+		ELSE
+			UPDATE RUNTIME_TraceQueryQueue SET [cancelled]= 1 WHERE  (([executed] = 0 AND [running] = 0) OR ([executed] = 0 AND  [running] = 1) OR ([executed] = 1 AND [resultRead] = 0));
+		
+		IF(@needToForce=0)
+		BEGIN
+			INSERT INTO RUNTIME_TraceQueryQueue(executed,running,cancelled,rTime,resultDeleted,resultRead,paramPFT,paramPTT,paramSchemaId,outputTable)
+			OUTPUT inserted.id INTO @LastIdTable
+			VALUES (0,0,0, SYSDATETIME(),0,0,@fromTime, @toTime,-1,'')
 
-            SELECT @lastId=[RUNTIME_ID], @lastTime=[TIME] FROM RUNTIME_TraceLS
+			--Create to be sent to the queue
+			SELECT @XMLMessage = (
+									SELECT *
+									FROM @LastIdTable
+									FOR XML PATH('')
+									,TYPE
+								)
 
-            INSERT INTO RUNTIME_TraceQuery	
-                    SELECT RUNTIME_Trace.*  FROM
-                        RUNTIME_Trace
-                        INNER JOIN
-                        (
-                            SELECT * FROM (SELECT [IDHEADER] , MIN([TIME]) AS minTime, IIF([IDHEADER]=@lastId, @lastTime,MAX([TIME]) ) AS maxTime FROM RUNTIME_Header GROUP BY [IDHEADER]) AS RHF
-                            WHERE	RHF.[maxTime]>= @fromTime
-                                    AND RHF.[minTime]<= @toTime
-                        ) AS RH
-                        ON RUNTIME_Trace.[RUNTIME_ID] = RH.[IDHEADER]
-        END
+			BEGIN DIALOG @dialog_handle  
+			FROM SERVICE RuntimeTraceService 
+			TO SERVICE 'RuntimeTraceService'
+			ON CONTRACT [RuntimeTraceContract]
+			WITH ENCRYPTION = OFF;
+			--Send message to the queue
+			SEND ON CONVERSATION @dialog_handle MESSAGE TYPE RuntimeTraceRequest(@XMLMessage);  
 
-    SELECT * FROM (
-                    SELECT 	RUNTIME_TraceQuery.[ID],RUNTIME_TraceQuery.[RUNTIME_ID],RUNTIME_TraceQuery.[GROUP],
-                            RUNTIME_TraceQuery.[COMPONENT],RUNTIME_TraceQuery.[FEEDBACK],RUNTIME_TraceQuery.[SETPOINT],
-                             @fromTime as [TIME],RUNTIME_TraceQuery.[SQLTIME]
-                    FROM RUNTIME_TraceQuery
-                    INNER JOIN (
-                                    SELECT [GROUP],[COMPONENT], MAX([TIME]) as [TIME] FROM RUNTIME_TraceQuery
-                                    WHERE [TIME]<= @fromTime
-                                    GROUP BY [GROUP], [COMPONENT]									
-                                ) AS [rLastValue]
-                    ON RUNTIME_TraceQuery.[COMPONENT] = [rLastValue].COMPONENT AND  RUNTIME_TraceQuery.[GROUP] = [rLastValue].[GROUP] AND  RUNTIME_TraceQuery.[TIME] = [rLastValue].[TIME]
-                    UNION
-                    SELECT RUNTIME_TraceQuery.* FROM RUNTIME_TraceQuery
-                    WHERE [TIME]> @fromTime AND [TIME]<=@toTime
-                ) AS r
-    INNER JOIN(
-                SELECT pkGroupId as [GROUP],pkComponentId as [COMPONENT]
-                FROM RUNTIME_SchemaComponent
-                WHERE pkSchemaId =@iSchema
-                UNION 
-				SELECT 0 as [GROUP], 0 as [COMPONENT]
-                ) AS [rComponents]
-    ON r.COMPONENT = [rComponents].[COMPONENT] AND r.[GROUP] = [rComponents].[GROUP]
-    ORDER BY r.[TIME] ASC ;
+			SELECT id, '' AS [TIME], 0 AS [Reason] FROM @LastIdTable
+		END
+
+	END
+	ELSE
+		SELECT -1 as [id], '' AS [TIME], 3 AS [Reason]
+
+	COMMIT TRANSACTION; 
 
 END
